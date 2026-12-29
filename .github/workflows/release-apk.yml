@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v2.0.2)"
         required: true
-        default: "v1.0.0"
+        default: "v2.0.2"
 
 permissions:
   contents: write
@@ -30,23 +30,34 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests & build Debug APK
+      - name: Decode permanent release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.WEBDECK_KEYSTORE_BASE64 }}
+        run: |
+          echo "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/webdeck-release.jks"
+
+      - name: Run unit tests & build signed Release APK
+        env:
+          WEBDECK_KEYSTORE_PATH: ${{ runner.temp }}/webdeck-release.jks
+          WEBDECK_KEYSTORE_PASSWORD: ${{ secrets.WEBDECK_KEYSTORE_PASSWORD }}
+          WEBDECK_KEY_ALIAS: ${{ secrets.WEBDECK_KEY_ALIAS }}
+          WEBDECK_KEY_PASSWORD: ${{ secrets.WEBDECK_KEY_PASSWORD }}
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleDebug
+          ./gradlew testDebugUnitTest assembleRelease
 
       - name: Prepare APK asset
         env:
           TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk "WebDeck-${TAG_NAME}-debug.apk"
+          cp app/build/outputs/apk/release/app-release.apk "WebDeck-${TAG_NAME}.apk"
 
-      - name: Create or update GitHub Release with APK
+      - name: Create or update GitHub Release with signed APK
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
-          APK_FILE="WebDeck-${TAG_NAME}-debug.apk"
+          APK_FILE="WebDeck-${TAG_NAME}.apk"
           if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
             gh release upload "${TAG_NAME}" "${APK_FILE}" --clobber
           else
@@ -54,17 +65,14 @@ jobs:
               --title "WebDeck ${TAG_NAME}" \
               --notes "## WebDeck ${TAG_NAME} — 안드로이드 로컬 웹앱 실행기
 
-          **PC나 Node.js 서버 없이** 로컬 프론트엔드 웹앱(ZIP 압축파일, \`dist/\` 빌드 폴더, 단일 HTML, **Vite · React · TypeScript 소스 ZIP**)을 안드로이드에서 바로 불러와 네이티브 앱처럼 실행할 수 있는 릴리즈입니다.
+          **PC나 Node.js 서버 없이** 로컬 프론트엔드 웹앱(ZIP 압축파일, \`dist/\` 빌드 폴더, 단일 HTML, **Vite · React · TypeScript 소스 ZIP**)을 안드로이드에서 바로 불러와 네이티브 앱처럼 실행할 수 있는 정식 서명 릴리즈입니다.
 
-          ### 주요 기능
-          - **로컬 웹앱 가져오기 (ZIP · 폴더 · 단일 HTML)**:
-            - \`dist/\`·\`build/\` 빌드 결과물이나 정적 HTML/CSS/JS는 **즉시 100% 오프라인 실행**
-            - \`package.json\` + \`src/main.tsx\` 기반 Vite/React/TS 소스 ZIP은 앱 내장 **온디바이스 번들러(\`esbuild-wasm\`)**가 기기 안에서 자동 번들링(\`importmap\` + Tailwind CSS 지원) 후 바로 실행
-          - **앱별 독립 가상 HTTPS 실행 환경**: ES 모듈, SPA 라우팅, 앱별 독립 \`localStorage\` 저장소 완벽 지원
-          - **JSON 내보내기/불러오기 & 파일 업로드·다운로드**: \`blob:\` 다운로드를 원본 파일명(\`.json\` 등) 그대로 \`Downloads\` 폴더에 저장, 다중 파일 선택 및 카메라 업로드 지원
-          - **안드로이드 홈 화면 바로가기 생성**: 가져온 로컬 웹앱을 홈 화면 아이콘으로 고정
-          - **전체 화면 실행·편의 기능**: 몰입 모드, 데스크톱(PC) 모드, 당겨서 새로고침, 뒤로가기 제스처, 카메라·마이크·위치 권한
+          ### 주요 개선 사항
+          - **영구 서명 키 적용 (인플레이스 업데이트 지원)**: 이제부터 모든 후속 버전(\`${TAG_NAME}\` 이후)은 동일한 서명 키로 빌드되므로, 앱을 삭제하지 않고 그대로 덮어쓰기 업데이트(데이터 유지)가 가능합니다.
+          - **JSON / Blob 다운로드 \`Failed to fetch\` 수정**: \`URL.createObjectURL\` 시점에 원본 \`Blob\`을 직접 캡처해 \`revokeObjectURL\` 타이밍과 무관하게 원본 파일명(\`.json\` 등)으로 \`Downloads\` 폴더에 저장합니다.
+          - **온디바이스 Vite · React · TS 빌더 (\`esbuild-wasm\`)** 및 **앱별 독립 가상 HTTPS 실행 환경** 지원.
 
           ### 설치 안내
-          - 아래 첨부된 \`${APK_FILE}\` 파일을 안드로이드 기기(Android 8.0 / API 26 이상)에 다운로드해 설치해 주세요."
+          - 아래 첨부된 \`${APK_FILE}\` 파일을 안드로이드 기기(Android 8.0 / API 26 이상)에 다운로드해 설치해 주세요.
+          - 기존 \`debug\` APK(\`v1.0.0\`~\`v2.0.1\`)를 사용 중이셨다면 이번 1회만 기존 앱을 삭제 후 설치해 주세요. 이후 업데이트부터는 삭제 없이 바로 업데이트됩니다."
           fi
