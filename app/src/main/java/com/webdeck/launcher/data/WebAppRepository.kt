@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.webdeck.launcher.local.LocalWebAppImporter
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -14,7 +15,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 private val Context.webDeckDataStore: DataStore<Preferences> by preferencesDataStore(
-    name = "webdeck_prefs"
+    name = "webdeck_prefs_v2"
 )
 
 class WebAppRepository(private val context: Context) {
@@ -25,7 +26,7 @@ class WebAppRepository(private val context: Context) {
     }
 
     private val appsKey = stringPreferencesKey("saved_web_apps_json")
-    private val initializedKey = booleanPreferencesKey("starter_apps_initialized")
+    private val initializedKey = booleanPreferencesKey("starter_apps_initialized_v2")
 
     val webApps: Flow<List<WebAppItem>> = context.webDeckDataStore.data.map { prefs ->
         val raw = prefs[appsKey]
@@ -37,11 +38,15 @@ class WebAppRepository(private val context: Context) {
         }
     }
 
-    suspend fun ensureStarterAppsIfFirstRun() {
+    suspend fun ensureSampleAppIfFirstRun() {
+        val alreadyInit = context.webDeckDataStore.data.first()[initializedKey] ?: false
+        if (alreadyInit) return
+
+        val sample = runCatching { LocalWebAppImporter.installBuiltInSampleApp(context) }.getOrNull()
         context.webDeckDataStore.edit { prefs ->
-            val initialized = prefs[initializedKey] ?: false
-            if (!initialized) {
-                prefs[appsKey] = json.encodeToString(PresetWebApps.defaultStarterApps())
+            if (prefs[initializedKey] != true) {
+                val initial = listOfNotNull(sample)
+                prefs[appsKey] = json.encodeToString(initial)
                 prefs[initializedKey] = true
             }
         }
@@ -66,6 +71,7 @@ class WebAppRepository(private val context: Context) {
     }
 
     suspend fun delete(id: String) {
+        LocalWebAppImporter.deleteAppFiles(context, id)
         context.webDeckDataStore.edit { prefs ->
             val updated = decodeList(prefs[appsKey]).filterNot { it.id == id }
             prefs[appsKey] = json.encodeToString(updated)

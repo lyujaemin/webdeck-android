@@ -189,19 +189,35 @@ object DataUrlDownloadHelper {
         safeName
     }
 
+    fun buildDownloadNameCaptureShim(): String = """
+        (function() {
+            if (window.__webdeckDownloadHooked) return;
+            window.__webdeckDownloadHooked = true;
+            document.addEventListener('click', function(e) {
+                var el = e.target && e.target.closest ? e.target.closest('a[download]') : null;
+                if (el) {
+                    var dl = el.getAttribute('download');
+                    if (dl) window.__webdeckLastDownloadName = dl;
+                }
+            }, true);
+        })();
+    """.trimIndent()
+
     fun buildBlobFetchJs(blobUrl: String, filename: String, mimeType: String): String {
         val escapedUrl = blobUrl.replace("\\", "\\\\").replace("'", "\\'")
         val escapedName = filename.replace("\\", "\\\\").replace("'", "\\'")
         val escapedMime = mimeType.replace("\\", "\\\\").replace("'", "\\'")
         return """
             (function() {
+                var targetName = window.__webdeckLastDownloadName || '$escapedName';
+                window.__webdeckLastDownloadName = null;
                 fetch('$escapedUrl')
                     .then(function(res) { return res.blob(); })
                     .then(function(blob) {
                         var reader = new FileReader();
                         reader.onloadend = function() {
                             if (window.WebDeckDownloadBridge && reader.result) {
-                                window.WebDeckDownloadBridge.onBlobData(reader.result, '$escapedName', '$escapedMime');
+                                window.WebDeckDownloadBridge.onBlobData(reader.result, targetName, '$escapedMime');
                             }
                         };
                         reader.readAsDataURL(blob);

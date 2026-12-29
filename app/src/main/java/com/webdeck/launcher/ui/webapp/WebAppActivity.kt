@@ -61,6 +61,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.AddToHomeScreen
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.DesktopWindows
@@ -74,6 +75,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -109,9 +111,14 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.webdeck.launcher.MainActivity
+import com.webdeck.launcher.data.BuildStatus
 import com.webdeck.launcher.data.UrlUtils
 import com.webdeck.launcher.data.WebAppItem
 import com.webdeck.launcher.data.WebAppRepository
+import com.webdeck.launcher.data.WebAppSourceType
+import com.webdeck.launcher.local.LocalWebAppImporter
+import com.webdeck.launcher.local.LocalWebAppServer
+import com.webdeck.launcher.local.OnDeviceBundler
 import com.webdeck.launcher.shortcut.PinShortcutResult
 import com.webdeck.launcher.shortcut.ShortcutHelper
 import com.webdeck.launcher.ui.theme.WebDeckTheme
@@ -125,6 +132,9 @@ class WebAppActivity : ComponentActivity() {
         const val EXTRA_APP_ID = "extra_app_id"
         const val EXTRA_APP_NAME = "extra_app_name"
         const val EXTRA_APP_URL = "extra_app_url"
+        const val EXTRA_SOURCE_TYPE = "extra_source_type"
+        const val EXTRA_LOCAL_SERVE_DIR = "extra_local_serve_dir"
+        const val EXTRA_LOCAL_SOURCE_DIR = "extra_local_source_dir"
         const val EXTRA_THEME_COLOR = "extra_theme_color"
         const val EXTRA_DESKTOP_MODE = "extra_desktop_mode"
         const val EXTRA_IMMERSIVE = "extra_immersive"
@@ -152,8 +162,10 @@ class WebAppActivity : ComponentActivity() {
     private lateinit var webView: WebView
     private lateinit var defaultMobileUserAgent: String
 
+    private var localServer: LocalWebAppServer? = null
+
     private var appItem by mutableStateOf(
-        WebAppItem(name = "WebApp", url = "https://www.google.com")
+        WebAppItem(name = "WebApp", url = "https://example.com")
     )
     private var currentUrl by mutableStateOf("")
     private var pageTitle by mutableStateOf("")
@@ -161,6 +173,7 @@ class WebAppActivity : ComponentActivity() {
     private var isLoading by mutableStateOf(true)
     private var isOnline by mutableStateOf(true)
     private var errorState by mutableStateOf<WebErrorState?>(null)
+    private var buildProgressText by mutableStateOf<String?>(null)
     private var desktopMode by mutableStateOf(false)
     private var immersiveMode by mutableStateOf(false)
     private var pullToRefreshEnabled by mutableStateOf(true)
@@ -272,13 +285,19 @@ class WebAppActivity : ComponentActivity() {
             runOnUiThread {
                 val wasOffline = !isOnline
                 isOnline = online
-                if (online && wasOffline && errorState != null) {
+                if (online && wasOffline && errorState != null && !appItem.isLocal) {
                     reloadCurrentPage()
                 }
             }
         }
 
-        // Record opened timestamp & refresh latest saved configuration if this app exists in repository
+        setContent {
+            WebDeckTheme {
+                WebAppRunnerScreen()
+            }
+        }
+
+        // Load latest stored metadata and start serving/building
         lifecycleScope.launch {
             val saved = repository.getById(appItem.id)
             if (saved != null) {
@@ -292,33 +311,7 @@ class WebAppActivity : ComponentActivity() {
                 repository.markOpened(saved.id)
                 ShortcutHelper.pushDynamicShortcut(applicationContext, saved)
             }
-        }
-
-        if (UrlUtils.isHttpOrHttps(appItem.url)) {
-            if (!isOnline) {
-                errorState = WebErrorMapper.fromWebViewError(
-                    WebViewClient.ERROR_HOST_LOOKUP,
-                    null,
-                    appItem.url
-                )
-                isLoading = false
-            } else {
-                webView.loadUrl(appItem.url)
-            }
-        } else {
-            errorState = WebErrorState(
-                errorCode = -1,
-                title = "지원하지 않는 주소입니다",
-                description = "http:// 또는 https:// 로 시작하는 웹 주소만 실행할 수 있습니다.",
-                failingUrl = appItem.url
-            )
-            isLoading = false
-        }
-
-        setContent {
-            WebDeckTheme {
-                WebAppRunnerScreen()
-            }
+            launchCurrentApp()
         }
     }
 
@@ -326,7 +319,7 @@ class WebAppActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         val incoming = parseWebAppFromIntent(intent)
-        if (incoming.url != appItem.url && UrlUtils.isHttpOrHttps(incoming.url)) {
+        if (incoming.id != appItem.id || incoming.url != appItem.url) {
             appItem = incoming
             currentUrl = incoming.url
             pageTitle = incoming.name
@@ -338,7 +331,125 @@ class WebAppActivity : ComponentActivity() {
             applySystemBarsMode(immersiveMode)
             updateTaskDescription(incoming.name, incoming.iconColorHex.toInt())
             errorState = null
-            webView.loadUrl(incoming.url)
+            lifecycleScope.launch {
+                val saved = repository.getById(incoming.id)
+                if (saved != null) appItem = saved
+                launchCurrentApp()
+            }
+        }
+    }
+
+    private suspend fun launchCurrentApp() {
+        val current = appItem
+        if (current.isLocal) {
+            val serveDir = LocalWebAppImporter.resolveServeDir(applicationContext, current)
+            if (serveDir == null) {
+                errorState = WebErrorState(
+                    errorCode = -2,
+                    title = "로컬 웹앱 파일을 찾을 수 없습니다",
+                    description = "저장된 앱 파일이 삭제되었거나 손상되었습니다. 런처에서 다시 가져와 주세요.",
+                    failingUrl = current.url
+                )
+                isLoading = false
+                return
+            }
+
+            val indexHtml = File(serveDir, "index.html")
+            if (current.sourceType == WebAppSourceType.LOCAL_VITE_SOURCE &&
+                (!indexHtml.isFile || current.buildStatus != BuildStatus.READY)
+            ) {
+                runOnDeviceBuildAndLoad(current)
+                return
+            }
+
+            if (!indexHtml.isFile) {
+                errorState = WebErrorState(
+                    errorCode = -2,
+                    title = "index.html 파일이 없습니다",
+                    description = "실행할 HTML 진입점을 찾을 수 없습니다.",
+                    failingUrl = current.url
+                )
+                isLoading = false
+                return
+            }
+
+            localServer = LocalWebAppServer(
+                virtualHost = WebAppItem.virtualHostFor(current.id),
+                serveRootDir = serveDir
+            )
+            errorState = null
+            webView.loadUrl(current.url)
+        } else {
+            localServer = null
+            if (!UrlUtils.isHttpOrHttps(current.url)) {
+                errorState = WebErrorState(
+                    errorCode = -1,
+                    title = "지원하지 않는 주소입니다",
+                    description = "http:// 또는 https:// 로 시작하는 웹 주소만 실행할 수 있습니다.",
+                    failingUrl = current.url
+                )
+                isLoading = false
+                return
+            }
+            if (!isOnline) {
+                errorState = WebErrorMapper.fromWebViewError(
+                    WebViewClient.ERROR_HOST_LOOKUP,
+                    null,
+                    current.url
+                )
+                isLoading = false
+            } else {
+                errorState = null
+                webView.loadUrl(current.url)
+            }
+        }
+    }
+
+    private suspend fun runOnDeviceBuildAndLoad(target: WebAppItem) {
+        val sourceDir = LocalWebAppImporter.resolveSourceDir(applicationContext, target)
+        val builtDir = LocalWebAppImporter.resolveServeDir(applicationContext, target)
+        if (sourceDir == null || builtDir == null || !sourceDir.isDirectory) {
+            errorState = WebErrorState(
+                errorCode = -3,
+                title = "소스 폴더를 찾을 수 없습니다",
+                description = "빌드할 원본 프로젝트 파일이 없습니다. ZIP 또는 폴더를 다시 가져와 주세요.",
+                failingUrl = target.url
+            )
+            isLoading = false
+            return
+        }
+
+        errorState = null
+        buildProgressText = "온디바이스 빌드 시작 중..."
+        val result = OnDeviceBundler.buildProject(
+            context = applicationContext,
+            sourceDir = sourceDir,
+            builtDir = builtDir,
+            onProgress = { msg -> runOnUiThread { buildProgressText = msg } }
+        )
+        buildProgressText = null
+
+        result.onSuccess {
+            val updated = target.copy(buildStatus = BuildStatus.READY, buildError = null)
+            appItem = updated
+            repository.upsert(updated)
+            localServer = LocalWebAppServer(
+                virtualHost = WebAppItem.virtualHostFor(updated.id),
+                serveRootDir = builtDir
+            )
+            webView.loadUrl(updated.url)
+        }.onFailure { err ->
+            val msg = err.localizedMessage ?: "빌드 중 오류가 발생했습니다."
+            val failed = target.copy(buildStatus = BuildStatus.FAILED, buildError = msg)
+            appItem = failed
+            repository.upsert(failed)
+            errorState = WebErrorState(
+                errorCode = -4,
+                title = "온디바이스 빌드 실패",
+                description = msg,
+                failingUrl = target.name
+            )
+            isLoading = false
         }
     }
 
@@ -381,8 +492,21 @@ class WebAppActivity : ComponentActivity() {
     private fun parseWebAppFromIntent(intent: Intent): WebAppItem {
         val rawUrl = intent.getStringExtra(EXTRA_APP_URL)
             ?: intent.dataString
-            ?: "https://www.google.com"
-        val normalized = UrlUtils.normalizeUrl(rawUrl).ifEmpty { rawUrl }
+            ?: "https://example.com"
+        val sourceType = runCatching {
+            WebAppSourceType.valueOf(intent.getStringExtra(EXTRA_SOURCE_TYPE) ?: "")
+        }.getOrElse {
+            if (rawUrl.contains(WebAppItem.LOCAL_VIRTUAL_DOMAIN)) {
+                WebAppSourceType.LOCAL_STATIC
+            } else {
+                WebAppSourceType.REMOTE_URL
+            }
+        }
+        val normalized = if (sourceType == WebAppSourceType.REMOTE_URL) {
+            UrlUtils.normalizeUrl(rawUrl).ifEmpty { rawUrl }
+        } else {
+            rawUrl
+        }
         val name = intent.getStringExtra(EXTRA_APP_NAME)
             ?.takeIf { it.isNotBlank() }
             ?: UrlUtils.suggestAppName(normalized).ifBlank { "WebApp" }
@@ -392,6 +516,9 @@ class WebAppActivity : ComponentActivity() {
             id = id,
             name = name,
             url = normalized,
+            sourceType = sourceType,
+            localServeDir = intent.getStringExtra(EXTRA_LOCAL_SERVE_DIR),
+            localSourceDir = intent.getStringExtra(EXTRA_LOCAL_SOURCE_DIR),
             iconColorHex = color,
             desktopMode = intent.getBooleanExtra(EXTRA_DESKTOP_MODE, false),
             fullScreenImmersive = intent.getBooleanExtra(EXTRA_IMMERSIVE, false),
@@ -470,6 +597,18 @@ class WebAppActivity : ComponentActivity() {
 
     private fun createWebViewClient(): WebViewClient = object : WebViewClient() {
 
+        override fun shouldInterceptRequest(
+            view: WebView?,
+            request: WebResourceRequest?
+        ): WebResourceResponse? {
+            if (request == null) return null
+            val server = localServer
+            if (server != null && server.shouldIntercept(request.url)) {
+                return server.intercept(request)
+            }
+            return super.shouldInterceptRequest(view, request)
+        }
+
         override fun shouldOverrideUrlLoading(
             view: WebView?,
             request: WebResourceRequest?
@@ -498,6 +637,7 @@ class WebAppActivity : ComponentActivity() {
             if (!url.isNullOrBlank()) {
                 currentUrl = url
             }
+            view?.evaluateJavascript(DataUrlDownloadHelper.buildDownloadNameCaptureShim(), null)
             CookieManager.getInstance().flush()
         }
 
@@ -623,7 +763,6 @@ class WebAppActivity : ComponentActivity() {
                 }
 
                 if (androidPerms.isEmpty()) {
-                    // Protected media ID or non-dangerous web capability
                     request.grant(request.resources)
                     return@runOnUiThread
                 }
@@ -705,7 +844,6 @@ class WebAppActivity : ComponentActivity() {
             isUserGesture: Boolean,
             resultMsg: android.os.Message?
         ): Boolean {
-            // Route target="_blank" links cleanly inside this WebView
             val hitTest = view?.hitTestResult
             val url = hitTest?.extra
             if (UrlUtils.isHttpOrHttps(url) && url != null) {
@@ -772,9 +910,9 @@ class WebAppActivity : ComponentActivity() {
             return
         }
 
-        val originDisplay = request.origin?.host ?: UrlUtils.extractHost(currentUrl)
+        val originDisplay = if (appItem.isLocal) appItem.name else (request.origin?.host ?: appItem.name)
         activePermissionPrompt = WebPermissionPrompt(
-            origin = originDisplay.ifBlank { appItem.name },
+            origin = originDisplay,
             requestedLabels = labels.ifEmpty { listOf("미디어 장치") },
             onAllow = {
                 activePermissionPrompt = null
@@ -791,7 +929,7 @@ class WebAppActivity : ComponentActivity() {
         origin: String,
         callback: GeolocationPermissions.Callback
     ) {
-        val host = UrlUtils.extractHost(origin).ifBlank { origin }
+        val host = if (appItem.isLocal) appItem.name else UrlUtils.extractHost(origin).ifBlank { origin }
         activePermissionPrompt = WebPermissionPrompt(
             origin = host,
             requestedLabels = listOf("현재 위치"),
@@ -840,7 +978,7 @@ class WebAppActivity : ComponentActivity() {
                     mimeType.ifBlank { "application/octet-stream" }
                 )
                 res.onSuccess { name ->
-                    Toast.makeText(this, "다운로드 완료: $name", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this, "다운로드 폴더에 저장됨: $name", Toast.LENGTH_LONG).show()
                 }.onFailure { err ->
                     Toast.makeText(
                         this,
@@ -850,7 +988,6 @@ class WebAppActivity : ComponentActivity() {
                 }
             }
             url.startsWith("blob:", ignoreCase = true) -> {
-                Toast.makeText(this, "파일 다운로드를 준비 중입니다...", Toast.LENGTH_SHORT).show()
                 val js = DataUrlDownloadHelper.buildBlobFetchJs(
                     url,
                     safeFilename,
@@ -923,7 +1060,7 @@ class WebAppActivity : ComponentActivity() {
                 res.onSuccess { savedName ->
                     Toast.makeText(
                         this@WebAppActivity,
-                        "다운로드 완료: $savedName",
+                        "다운로드 폴더에 저장됨: $savedName",
                         Toast.LENGTH_LONG
                     ).show()
                 }.onFailure { err ->
@@ -1045,7 +1182,7 @@ class WebAppActivity : ComponentActivity() {
 
     private fun reloadCurrentPage() {
         errorState = null
-        if (!NetworkMonitor.isCurrentlyOnline(this)) {
+        if (!appItem.isLocal && !NetworkMonitor.isCurrentlyOnline(this)) {
             isOnline = false
             errorState = WebErrorMapper.fromWebViewError(
                 WebViewClient.ERROR_HOST_LOOKUP,
@@ -1054,7 +1191,6 @@ class WebAppActivity : ComponentActivity() {
             )
             return
         }
-        isOnline = true
         val target = webView.url
         if (target.isNullOrBlank() || target == "about:blank") {
             webView.loadUrl(appItem.url)
@@ -1091,15 +1227,13 @@ class WebAppActivity : ComponentActivity() {
         }
 
         Box(modifier = rootModifier) {
-            // Main WebView wrapped in pull-to-refresh
             AndroidView(
                 factory = { swipeRefreshLayout },
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Thin subtle top progress bar while loading
             AnimatedVisibility(
-                visible = isLoading && loadingProgress in 1..99 && errorState == null,
+                visible = isLoading && loadingProgress in 1..99 && errorState == null && buildProgressText == null,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.align(Alignment.TopCenter)
@@ -1114,9 +1248,9 @@ class WebAppActivity : ComponentActivity() {
                 )
             }
 
-            // Live offline notification pill when connection drops on a cached page
+            // Offline pill only for remote URL apps
             AnimatedVisibility(
-                visible = !isOnline && errorState == null,
+                visible = !appItem.isLocal && !isOnline && errorState == null,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier
@@ -1149,20 +1283,61 @@ class WebAppActivity : ComponentActivity() {
                 }
             }
 
-            // Full Offline / Error Screen overlay
+            // On-device build progress overlay for Vite / React / TS source apps
+            val activeBuildMsg = buildProgressText
+            if (activeBuildMsg != null) {
+                Surface(
+                    modifier = Modifier.fillMaxSize(),
+                    color = MaterialTheme.colorScheme.background
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        CircularProgressIndicator()
+                        Spacer(modifier = Modifier.height(20.dp))
+                        Text(
+                            text = "${appItem.name} 빌드 중",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = activeBuildMsg,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+
+            // Offline / Error Screen overlay
             val activeError = errorState
-            if (activeError != null) {
+            if (activeError != null && activeBuildMsg == null) {
                 OfflineErrorOverlay(
                     error = activeError,
                     appName = appItem.name,
-                    onRetry = { reloadCurrentPage() },
+                    canRebuild = appItem.sourceType == WebAppSourceType.LOCAL_VITE_SOURCE,
+                    onRetry = {
+                        if (appItem.sourceType == WebAppSourceType.LOCAL_VITE_SOURCE &&
+                            appItem.buildStatus != BuildStatus.READY
+                        ) {
+                            lifecycleScope.launch { runOnDeviceBuildAndLoad(appItem) }
+                        } else {
+                            reloadCurrentPage()
+                        }
+                    },
                     onClearCacheRetry = { clearCacheAndReload() },
                     onGoHome = { returnToLauncher() }
                 )
             }
 
-            // Discreet floating quick-menu handle (stays completely out of the way)
-            if (fullscreenCustomView == null) {
+            // Discreet floating quick-menu button
+            if (fullscreenCustomView == null && activeBuildMsg == null) {
                 Surface(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
@@ -1185,7 +1360,6 @@ class WebAppActivity : ComponentActivity() {
                 }
             }
 
-            // HTML5 Fullscreen Video overlay
             val customView = fullscreenCustomView
             if (customView != null) {
                 AndroidView(
@@ -1207,12 +1381,17 @@ class WebAppActivity : ComponentActivity() {
             }
         }
 
-        // Quick Actions Modal Bottom Sheet
         if (showQuickMenu) {
             ModalBottomSheet(onDismissRequest = { showQuickMenu = false }) {
                 WebAppQuickMenuSheet(
                     title = pageTitle.ifBlank { appItem.name },
-                    url = currentUrl.ifBlank { appItem.url },
+                    subtitle = if (appItem.isLocal) {
+                        "${appItem.detectedStack ?: "로컬 웹앱"} · 기기 내부 실행"
+                    } else {
+                        currentUrl.ifBlank { appItem.url }
+                    },
+                    isLocal = appItem.isLocal,
+                    canRebuild = appItem.sourceType == WebAppSourceType.LOCAL_VITE_SOURCE,
                     canGoBack = ::webView.isInitialized && webView.canGoBack(),
                     desktopMode = desktopMode,
                     immersiveMode = immersiveMode,
@@ -1228,6 +1407,10 @@ class WebAppActivity : ComponentActivity() {
                         showQuickMenu = false
                         errorState = null
                         webView.loadUrl(appItem.url)
+                    },
+                    onRebuild = {
+                        showQuickMenu = false
+                        lifecycleScope.launch { runOnDeviceBuildAndLoad(appItem) }
                     },
                     onToggleDesktop = { enabled ->
                         desktopMode = enabled
@@ -1293,7 +1476,6 @@ class WebAppActivity : ComponentActivity() {
             }
         }
 
-        // In-app website permission confirmation dialog (Camera / Mic / Geolocation)
         val prompt = activePermissionPrompt
         if (prompt != null) {
             AlertDialog(
@@ -1323,6 +1505,7 @@ class WebAppActivity : ComponentActivity() {
 private fun OfflineErrorOverlay(
     error: WebErrorState,
     appName: String,
+    canRebuild: Boolean,
     onRetry: () -> Unit,
     onClearCacheRetry: () -> Unit,
     onGoHome: () -> Unit
@@ -1394,9 +1577,13 @@ private fun OfflineErrorOverlay(
                 onClick = onRetry,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                Icon(
+                    if (canRebuild) Icons.Rounded.Build else Icons.Rounded.Refresh,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("다시 시도")
+                Text(if (canRebuild) "다시 빌드 및 실행" else "다시 시도")
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -1424,13 +1611,16 @@ private fun OfflineErrorOverlay(
 @Composable
 private fun WebAppQuickMenuSheet(
     title: String,
-    url: String,
+    subtitle: String,
+    isLocal: Boolean,
+    canRebuild: Boolean,
     canGoBack: Boolean,
     desktopMode: Boolean,
     immersiveMode: Boolean,
     onBack: () -> Unit,
     onReload: () -> Unit,
     onGoStartUrl: () -> Unit,
+    onRebuild: () -> Unit,
     onToggleDesktop: (Boolean) -> Unit,
     onToggleImmersive: (Boolean) -> Unit,
     onPinShortcut: () -> Unit,
@@ -1453,7 +1643,7 @@ private fun WebAppQuickMenuSheet(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = url,
+                text = subtitle,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -1463,7 +1653,6 @@ private fun WebAppQuickMenuSheet(
 
         Spacer(modifier = Modifier.height(12.dp))
 
-        // Quick action icon bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1486,11 +1675,13 @@ private fun WebAppQuickMenuSheet(
                 label = "첫 화면",
                 onClick = onGoStartUrl
             )
-            QuickActionTile(
-                icon = Icons.Rounded.Share,
-                label = "공유",
-                onClick = onShareUrl
-            )
+            if (!isLocal) {
+                QuickActionTile(
+                    icon = Icons.Rounded.Share,
+                    label = "공유",
+                    onClick = onShareUrl
+                )
+            }
         }
 
         Spacer(modifier = Modifier.height(12.dp))
@@ -1520,17 +1711,28 @@ private fun WebAppQuickMenuSheet(
 
         HorizontalDivider()
 
+        if (canRebuild) {
+            ListItem(
+                headlineContent = { Text("소스 다시 빌드") },
+                supportingContent = { Text("온디바이스 esbuild로 번들을 재생성합니다") },
+                leadingContent = { Icon(Icons.Rounded.Build, contentDescription = null) },
+                modifier = Modifier.clickable(onClick = onRebuild)
+            )
+        }
+
         ListItem(
             headlineContent = { Text("홈 화면에 바로가기 추가") },
             leadingContent = { Icon(Icons.AutoMirrored.Rounded.AddToHomeScreen, contentDescription = null) },
             modifier = Modifier.clickable(onClick = onPinShortcut)
         )
 
-        ListItem(
-            headlineContent = { Text("기본 브라우저로 열기") },
-            leadingContent = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null) },
-            modifier = Modifier.clickable(onClick = onOpenExternal)
-        )
+        if (!isLocal) {
+            ListItem(
+                headlineContent = { Text("기본 브라우저로 열기") },
+                leadingContent = { Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null) },
+                modifier = Modifier.clickable(onClick = onOpenExternal)
+            )
+        }
 
         ListItem(
             headlineContent = { Text("WebDeck 런처로 이동") },

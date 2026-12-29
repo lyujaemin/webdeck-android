@@ -15,6 +15,7 @@ import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import com.webdeck.launcher.data.WebAppItem
+import com.webdeck.launcher.data.WebAppSourceType
 import com.webdeck.launcher.ui.webapp.WebAppActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -36,6 +37,9 @@ object ShortcutHelper {
             putExtra(WebAppActivity.EXTRA_APP_ID, app.id)
             putExtra(WebAppActivity.EXTRA_APP_NAME, app.name)
             putExtra(WebAppActivity.EXTRA_APP_URL, app.url)
+            putExtra(WebAppActivity.EXTRA_SOURCE_TYPE, app.sourceType.name)
+            putExtra(WebAppActivity.EXTRA_LOCAL_SERVE_DIR, app.localServeDir)
+            putExtra(WebAppActivity.EXTRA_LOCAL_SOURCE_DIR, app.localSourceDir)
             putExtra(WebAppActivity.EXTRA_THEME_COLOR, app.iconColorHex)
             putExtra(WebAppActivity.EXTRA_DESKTOP_MODE, app.desktopMode)
             putExtra(WebAppActivity.EXTRA_IMMERSIVE, app.fullScreenImmersive)
@@ -93,7 +97,11 @@ object ShortcutHelper {
     private fun shortcutIdFor(appId: String): String = "webdeck_app_$appId"
 
     private suspend fun createShortcutIcon(app: WebAppItem): IconCompat {
-        val favicon = app.faviconUrl?.let { fetchFaviconBitmap(it) }
+        val favicon = if (app.sourceType == WebAppSourceType.REMOTE_URL) {
+            app.faviconUrl?.let { fetchFaviconBitmap(it) }
+        } else {
+            null
+        }
         val bitmap = renderAdaptiveIconBitmap(app, favicon)
         return IconCompat.createWithAdaptiveBitmap(bitmap)
     }
@@ -104,7 +112,7 @@ object ShortcutHelper {
                 connectTimeout = 3000
                 readTimeout = 3000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "WebDeck-Android/1.0")
+                setRequestProperty("User-Agent", "WebDeck-Android/2.0")
             }
             connection.inputStream.use { stream ->
                 val decoded = BitmapFactory.decodeStream(stream)
@@ -118,9 +126,6 @@ object ShortcutHelper {
         }.getOrNull()
     }
 
-    /**
-     * Renders a 216x216 adaptive-icon-safe bitmap (safe zone is centered 132x132).
-     */
     private fun renderAdaptiveIconBitmap(app: WebAppItem, favicon: Bitmap?): Bitmap {
         val size = 216
         val bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -130,7 +135,6 @@ object ShortcutHelper {
         canvas.drawColor(bgColor)
 
         if (favicon != null && app.iconEmoji.isNullOrBlank()) {
-            // Draw soft white inner tile so dark/transparent favicons stay legible on any theme color
             val tileMargin = 48f
             val tileRect = RectF(tileMargin, tileMargin, size - tileMargin, size - tileMargin)
             val tilePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

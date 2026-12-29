@@ -3,7 +3,6 @@ package com.webdeck.launcher.ui.home
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,12 +27,12 @@ import androidx.compose.material.icons.rounded.Title
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -51,7 +50,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
-import com.webdeck.launcher.data.PresetWebApps
 import com.webdeck.launcher.data.UrlUtils
 import com.webdeck.launcher.data.WebAppColors
 import com.webdeck.launcher.data.WebAppItem
@@ -76,6 +74,7 @@ fun AddEditWebAppSheet(
     ) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val isLocalEdit = editingApp?.isLocal == true
 
     var urlText by remember(editingApp) { mutableStateOf(editingApp?.url ?: "") }
     var nameText by remember(editingApp) { mutableStateOf(editingApp?.name ?: "") }
@@ -91,7 +90,7 @@ fun AddEditWebAppSheet(
     var allowGeo by remember(editingApp) { mutableStateOf(editingApp?.allowGeolocation ?: true) }
     var pinAfterSave by remember(editingApp) { mutableStateOf(false) }
 
-    val isUrlValid = remember(urlText) { UrlUtils.isValidWebUrl(urlText) }
+    val isUrlValid = remember(urlText, isLocalEdit) { isLocalEdit || UrlUtils.isValidWebUrl(urlText) }
     val canSave = isUrlValid && nameText.trim().isNotEmpty()
 
     ModalBottomSheet(
@@ -109,71 +108,66 @@ fun AddEditWebAppSheet(
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             Text(
-                text = if (editingApp == null) "새 웹앱 추가" else "웹앱 설정 편집",
+                text = when {
+                    editingApp == null -> "원격 웹앱 URL 추가"
+                    isLocalEdit -> "로컬 웹앱 설정 편집"
+                    else -> "웹앱 설정 편집"
+                },
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold
             )
 
-            // Quick presets when creating a new WebApp
-            if (editingApp == null) {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "빠른 추천",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        PresetWebApps.quickPresets.forEach { preset ->
-                            FilterChip(
-                                selected = urlText == preset.url,
-                                onClick = {
-                                    urlText = preset.url
-                                    nameText = preset.name
-                                    selectedColor = preset.iconColorHex
-                                    userEditedName = true
-                                },
-                                label = { Text(preset.name) }
-                            )
-                        }
+            if (isLocalEdit) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = editingApp.detectedStack ?: "로컬 웹앱",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "독립 실행 도메인: ${editingApp.url}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
-            }
-
-            OutlinedTextField(
-                value = urlText,
-                onValueChange = { next ->
-                    urlText = next
-                    if (!userEditedName) {
-                        val suggested = UrlUtils.suggestAppName(next)
-                        if (suggested.isNotBlank()) {
-                            nameText = suggested
-                            selectedColor = WebAppColors.colorForSeed(suggested)
+            } else {
+                OutlinedTextField(
+                    value = urlText,
+                    onValueChange = { next ->
+                        urlText = next
+                        if (!userEditedName) {
+                            val suggested = UrlUtils.suggestAppName(next)
+                            if (suggested.isNotBlank()) {
+                                nameText = suggested
+                                selectedColor = WebAppColors.colorForSeed(suggested)
+                            }
                         }
-                    }
-                },
-                label = { Text("웹앱 주소 (URL)") },
-                placeholder = { Text("https://example.com 또는 localhost:3000") },
-                leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null) },
-                singleLine = true,
-                isError = urlText.isNotBlank() && !isUrlValid,
-                supportingText = {
-                    if (urlText.isNotBlank() && !isUrlValid) {
-                        Text("올바른 도메인 또는 http(s):// 주소를 입력해 주세요.")
-                    } else {
-                        Text("https:// 생략 시 자동으로 적용됩니다.")
-                    }
-                },
-                keyboardOptions = KeyboardOptions(
-                    keyboardType = KeyboardType.Uri,
-                    imeAction = ImeAction.Next
-                ),
-                modifier = Modifier.fillMaxWidth()
-            )
+                    },
+                    label = { Text("웹앱 주소 (URL)") },
+                    placeholder = { Text("https://example.com 또는 localhost:5173") },
+                    leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null) },
+                    singleLine = true,
+                    isError = urlText.isNotBlank() && !isUrlValid,
+                    supportingText = {
+                        if (urlText.isNotBlank() && !isUrlValid) {
+                            Text("올바른 도메인 또는 http(s):// 주소를 입력해 주세요.")
+                        } else {
+                            Text("https:// 생략 시 자동으로 적용됩니다.")
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Next
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
 
             OutlinedTextField(
                 value = nameText,
@@ -189,7 +183,6 @@ fun AddEditWebAppSheet(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            // Icon color & optional custom emoji
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = "아이콘 배경 색상",
@@ -238,7 +231,7 @@ fun AddEditWebAppSheet(
                 value = emojiText,
                 onValueChange = { emojiText = it.take(2) },
                 label = { Text("아이콘 이모지 (선택)") },
-                placeholder = { Text("비워두면 사이트 파비콘을 자동으로 사용합니다") },
+                placeholder = { Text("예: 📊, 📝 (비워두면 첫 글자 아이콘 사용)") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -267,14 +260,14 @@ fun AddEditWebAppSheet(
 
             SettingSwitchRow(
                 title = "데스크톱(PC) 모드",
-                subtitle = "모바일 대신 데스크톱 버전 화면으로 요청합니다",
+                subtitle = "모바일 대신 넓은 PC 버전 화면으로 요청합니다",
                 checked = desktopMode,
                 onCheckedChange = { desktopMode = it }
             )
 
             SettingSwitchRow(
                 title = "카메라·마이크 권한 허용",
-                subtitle = "QR 스캔, 화상통화, 음성 입력 등 미디어 기능 지원",
+                subtitle = "QR 스캔, 사진 업로드, 음성 입력 등 미디어 기능 지원",
                 checked = allowMedia,
                 onCheckedChange = { allowMedia = it }
             )
