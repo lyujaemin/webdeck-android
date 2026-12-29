@@ -80,6 +80,23 @@ class LocalWebAppServer(
             "Access-Control-Allow-Origin" to "*",
             "Cache-Control" to "no-cache"
         )
+        if (mime == "text/html") {
+            val html = runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+            if (html != null) {
+                val injected = injectEarlyScript(
+                    html,
+                    com.webdeck.launcher.ui.webapp.DataUrlDownloadHelper.buildDownloadNameCaptureShim()
+                )
+                return WebResourceResponse(
+                    mime,
+                    "UTF-8",
+                    200,
+                    "OK",
+                    headers,
+                    ByteArrayInputStream(injected.toByteArray(Charsets.UTF_8))
+                )
+            }
+        }
         return WebResourceResponse(
             mime,
             encoding,
@@ -88,6 +105,20 @@ class LocalWebAppServer(
             headers,
             FileInputStream(file)
         )
+    }
+
+    companion object {
+        internal fun injectEarlyScript(html: String, scriptBody: String): String {
+            val tag = "<script>\n$scriptBody\n</script>\n"
+            val headRegex = Regex("<head\\b[^>]*>", RegexOption.IGNORE_CASE)
+            val match = headRegex.find(html)
+            return if (match != null) {
+                val insertPos = match.range.last + 1
+                html.substring(0, insertPos) + "\n" + tag + html.substring(insertPos)
+            } else {
+                tag + html
+            }
+        }
     }
 
     private fun notFoundResponse(): WebResourceResponse {

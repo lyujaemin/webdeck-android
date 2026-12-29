@@ -628,6 +628,7 @@ class WebAppActivity : ComponentActivity() {
             }
             isLoading = true
             errorState = null
+            view?.evaluateJavascript(DataUrlDownloadHelper.buildDownloadNameCaptureShim(), null)
         }
 
         override fun onPageFinished(view: WebView?, url: String?) {

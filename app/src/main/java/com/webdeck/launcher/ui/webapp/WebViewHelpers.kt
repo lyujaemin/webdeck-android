@@ -148,7 +148,7 @@ object DataUrlDownloadHelper {
 
         val header = dataUrl.substring(5, commaIndex) // after "data:"
         val payload = dataUrl.substring(commaIndex + 1)
-        val mimeType = header.substringBefore(';').ifBlank { fallbackMimeType }
+        val rawMime = header.substringBefore(';').trim().ifBlank { fallbackMimeType.trim() }
         val isBase64 = header.contains(";base64", ignoreCase = true)
 
         val bytes = if (isBase64) {
@@ -157,13 +157,13 @@ object DataUrlDownloadHelper {
             java.net.URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
         }
 
-        val safeName = suggestedFilename.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            .ifBlank { "download_${System.currentTimeMillis()}" }
+        val safeName = sanitizeFilename(suggestedFilename, rawMime)
+        val resolvedMime = resolveDownloadMimeType(safeName, rawMime)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, safeName)
-                put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
                 put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
@@ -189,16 +189,144 @@ object DataUrlDownloadHelper {
         safeName
     }
 
+    internal fun sanitizeFilename(suggestedFilename: String, mimeType: String): String {
+        val cleaned = suggestedFilename
+            .trim()
+            .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            .ifBlank { "download_${System.currentTimeMillis()}" }
+        if (cleaned.contains('.')) return cleaned
+        val inferredExt = when (mimeType.lowercase()) {
+            "application/json", "text/json" -> ".json"
+            "text/csv" -> ".csv"
+            "text/plain" -> ".txt"
+            "text/html" -> ".html"
+            "image/png" -> ".png"
+            "image/jpeg" -> ".jpg"
+            "image/svg+xml" -> ".svg"
+            "application/pdf" -> ".pdf"
+            else -> ""
+        }
+        return cleaned + inferredExt
+    }
+
+    internal fun resolveDownloadMimeType(filename: String, rawMime: String): String {
+        val normalized = rawMime.lowercase().substringBefore(';').trim()
+        if (normalized.isNotBlank() && normalized != "application/octet-stream") {
+            return normalized
+        }
+        return when (filename.substringAfterLast('.', "").lowercase()) {
+            "json" -> "application/json"
+            "csv" -> "text/csv"
+            "txt", "md" -> "text/plain"
+            "html", "htm" -> "text/html"
+            "xml" -> "application/xml"
+            "svg" -> "image/svg+xml"
+            "png" -> "image/png"
+            "jpg", "jpeg" -> "image/jpeg"
+            "webp" -> "image/webp"
+            "pdf" -> "application/pdf"
+            "zip" -> "application/zip"
+            else -> "application/octet-stream"
+        }
+    }
+
+    /**
+     * Early JS shim that captures raw Blob objects passed to `URL.createObjectURL`, delays
+     * `URL.revokeObjectURL`, and intercepts `<a download href="blob:/data:">` clicks directly
+     * so JSON/CSV/file exports succeed reliably without hitting `fetch('blob:...')` errors.
+     */
     fun buildDownloadNameCaptureShim(): String = """
         (function() {
             if (window.__webdeckDownloadHooked) return;
             window.__webdeckDownloadHooked = true;
-            document.addEventListener('click', function(e) {
-                var el = e.target && e.target.closest ? e.target.closest('a[download]') : null;
-                if (el) {
-                    var dl = el.getAttribute('download');
-                    if (dl) window.__webdeckLastDownloadName = dl;
+
+            var blobMap = new Map();
+            window.__webdeckBlobMap = blobMap;
+
+            if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+                var origCreate = URL.createObjectURL.bind(URL);
+                URL.createObjectURL = function(obj) {
+                    var url = origCreate(obj);
+                    try {
+                        if (obj && typeof Blob !== 'undefined' && obj instanceof Blob) {
+                            blobMap.set(url, obj);
+                            if (blobMap.size > 32) {
+                                var firstKey = blobMap.keys().next().value;
+                                if (firstKey) blobMap.delete(firstKey);
+                            }
+                        }
+                    } catch (_) {}
+                    return url;
+                };
+            }
+
+            if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+                var origRevoke = URL.revokeObjectURL.bind(URL);
+                URL.revokeObjectURL = function(url) {
+                    setTimeout(function() {
+                        try { origRevoke(url); } catch (_) {}
+                        try { blobMap.delete(url); } catch (_) {}
+                    }, 30000);
+                };
+            }
+
+            function sendBlobToNative(blob, filename, fallbackMime) {
+                if (!window.WebDeckDownloadBridge) return false;
+                var reader = new FileReader();
+                reader.onloadend = function() {
+                    if (reader.result) {
+                        var mime = (blob && blob.type) ? blob.type : (fallbackMime || 'application/octet-stream');
+                        window.WebDeckDownloadBridge.onBlobData(String(reader.result), filename || '', mime);
+                    }
+                };
+                reader.onerror = function() {
+                    window.WebDeckDownloadBridge.onBlobError('Blob 읽기 실패');
+                };
+                reader.readAsDataURL(blob);
+                return true;
+            }
+
+            function tryHandleAnchorDownload(el) {
+                if (!el || !window.WebDeckDownloadBridge) return false;
+                var href = el.getAttribute('href') || el.href || '';
+                var dl = el.getAttribute('download');
+                if (dl) window.__webdeckLastDownloadName = dl;
+                if (!href) return false;
+
+                if (href.indexOf('blob:') === 0) {
+                    var captured = blobMap.get(href);
+                    if (captured) {
+                        var name = dl || ('download_' + Date.now());
+                        return sendBlobToNative(captured, name, captured.type || 'application/octet-stream');
+                    }
+                } else if (href.indexOf('data:') === 0 && dl !== null) {
+                    window.WebDeckDownloadBridge.onBlobData(href, dl || ('download_' + Date.now()), 'application/octet-stream');
+                    return true;
                 }
+                return false;
+            }
+
+            if (typeof HTMLAnchorElement !== 'undefined' && HTMLAnchorElement.prototype && HTMLAnchorElement.prototype.click) {
+                var origAnchorClick = HTMLAnchorElement.prototype.click;
+                HTMLAnchorElement.prototype.click = function() {
+                    try {
+                        if (tryHandleAnchorDownload(this)) {
+                            return;
+                        }
+                    } catch (_) {}
+                    return origAnchorClick.apply(this, arguments);
+                };
+            }
+
+            document.addEventListener('click', function(e) {
+                var el = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+                if (!el) return;
+                try {
+                    if (tryHandleAnchorDownload(el)) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                    }
+                } catch (_) {}
             }, true);
         })();
     """.trimIndent()
@@ -211,22 +339,59 @@ object DataUrlDownloadHelper {
             (function() {
                 var targetName = window.__webdeckLastDownloadName || '$escapedName';
                 window.__webdeckLastDownloadName = null;
-                fetch('$escapedUrl')
-                    .then(function(res) { return res.blob(); })
-                    .then(function(blob) {
-                        var reader = new FileReader();
-                        reader.onloadend = function() {
-                            if (window.WebDeckDownloadBridge && reader.result) {
-                                window.WebDeckDownloadBridge.onBlobData(reader.result, targetName, '$escapedMime');
-                            }
-                        };
-                        reader.readAsDataURL(blob);
-                    })
-                    .catch(function(err) {
-                        if (window.WebDeckDownloadBridge) {
-                            window.WebDeckDownloadBridge.onBlobError(String(err));
+
+                function forwardBlob(blob) {
+                    var reader = new FileReader();
+                    reader.onloadend = function() {
+                        if (window.WebDeckDownloadBridge && reader.result) {
+                            var mime = (blob && blob.type) ? blob.type : '$escapedMime';
+                            window.WebDeckDownloadBridge.onBlobData(String(reader.result), targetName, mime);
                         }
-                    });
+                    };
+                    reader.onerror = function() {
+                        if (window.WebDeckDownloadBridge) {
+                            window.WebDeckDownloadBridge.onBlobError('파일 데이터를 읽지 못했습니다.');
+                        }
+                    };
+                    reader.readAsDataURL(blob);
+                }
+
+                // 1. Prefer raw Blob captured directly at URL.createObjectURL (immune to revokeObjectURL / fetch issues)
+                try {
+                    if (window.__webdeckBlobMap && window.__webdeckBlobMap.has('$escapedUrl')) {
+                        forwardBlob(window.__webdeckBlobMap.get('$escapedUrl'));
+                        return;
+                    }
+                } catch (_) {}
+
+                // 2. Fallback via XMLHttpRequest (more reliable than fetch for blob: URLs in Android WebView)
+                try {
+                    var xhr = new XMLHttpRequest();
+                    xhr.open('GET', '$escapedUrl', true);
+                    xhr.responseType = 'blob';
+                    xhr.onload = function() {
+                        if (xhr.response) {
+                            forwardBlob(xhr.response);
+                        } else if (window.WebDeckDownloadBridge) {
+                            window.WebDeckDownloadBridge.onBlobError('빈 다운로드 응답입니다.');
+                        }
+                    };
+                    xhr.onerror = function() {
+                        fetch('$escapedUrl')
+                            .then(function(res) { return res.blob(); })
+                            .then(forwardBlob)
+                            .catch(function(err) {
+                                if (window.WebDeckDownloadBridge) {
+                                    window.WebDeckDownloadBridge.onBlobError(String(err));
+                                }
+                            });
+                    };
+                    xhr.send();
+                } catch (err) {
+                    if (window.WebDeckDownloadBridge) {
+                        window.WebDeckDownloadBridge.onBlobError(String(err));
+                    }
+                }
             })();
         """.trimIndent()
     }

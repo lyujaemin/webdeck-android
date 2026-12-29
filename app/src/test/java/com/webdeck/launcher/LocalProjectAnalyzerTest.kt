@@ -87,4 +87,32 @@ class LocalProjectAnalyzerTest {
         assertEquals("application/wasm" to null, MimeTypeHelper.mimeAndEncodingFor("esbuild.wasm"))
         assertEquals("text/css" to "UTF-8", MimeTypeHelper.mimeAndEncodingFor("style.css"))
     }
+
+    @Test
+    fun dataUrlDownloadHelper_infersJsonExtensionAndMimeType() {
+        assertEquals(
+            "jeongsi-backup.json",
+            com.webdeck.launcher.ui.webapp.DataUrlDownloadHelper.sanitizeFilename(
+                "jeongsi-backup",
+                "application/json"
+            )
+        )
+        assertEquals(
+            "application/json",
+            com.webdeck.launcher.ui.webapp.DataUrlDownloadHelper.resolveDownloadMimeType(
+                "jeongsi-backup.json",
+                "application/octet-stream"
+            )
+        )
+    }
+
+    @Test
+    fun localWebAppServer_injectsEarlyScriptInsideHead() {
+        val html = "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>"
+        val injected = com.webdeck.launcher.local.LocalWebAppServer.injectEarlyScript(html, "window.__ok=1;")
+        val headIdx = injected.indexOf("<head>")
+        val scriptIdx = injected.indexOf("window.__ok=1;")
+        val metaIdx = injected.indexOf("<meta")
+        org.junit.Assert.assertTrue(scriptIdx in (headIdx + 1) until metaIdx)
+    }
 }
